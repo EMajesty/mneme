@@ -1,0 +1,22 @@
+use crate::{config::Config, db::LibraryDb, metadata};
+use anyhow::Result;
+use rusqlite::params;
+use std::{collections::HashSet, fs::File, io::Read, path::Path};
+use walkdir::WalkDir;
+
+pub fn reconcile(db:&LibraryDb,cfg:&Config, cancel:Option<&std::sync::atomic::AtomicBool>)->Result<usize>{
+    let mut count=0; let roots=cfg.roots(); let mut seen=HashSet::new();
+    for root in roots { if !root.is_dir(){continue;} let mut complete=true;
+        for item in WalkDir::new(&root).follow_links(false).into_iter().filter_map(Result::ok){
+            if cancel.is_some_and(|x|x.load(std::sync::atomic::Ordering::Relaxed)){return Ok(count)}
+            let p=item.path(); if !item.file_type().is_file() || !allowed(p,&cfg.library.formats){continue;}
+            match index_one(db,cfg,p){Ok(())=>{seen.insert(p.to_string_lossy().to_string());count+=1;},Err(_)=>complete=false}
+        }
+        if complete { let c=db.conn.lock().unwrap(); let prefix=root.to_string_lossy().to_string(); let mut st=c.prepare("SELECT path FROM files WHERE path LIKE ? AND missing=0")?; let paths:Vec<String>=st.query_map([format!("{prefix}%")],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?; for old in paths {if !seen.contains(&old) && !Path::new(&old).exists(){c.execute("UPDATE files SET missing=1 WHERE path=?",[old])?;}} }
+    } Ok(count)
+}
+fn allowed(p:&Path,formats:&[String])->bool{p.extension().and_then(|x|x.to_str()).is_some_and(|x|formats.iter().any(|f|f.eq_ignore_ascii_case(x)))}
+fn index_one(db:&LibraryDb,cfg:&Config,path:&Path)->Result<()>{let meta=std::fs::metadata(path)?;let size=meta.len() as i64;let modified=meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;let p=path.to_string_lossy().to_string();let format=path.extension().and_then(|x|x.to_str()).unwrap_or("").to_lowercase();let c=db.conn.lock().unwrap();if let Some((old_size,old_mod))=c.query_row("SELECT size,modified FROM files WHERE path=?",[&p],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).ok(){if old_size==size&&old_mod==modified{c.execute("UPDATE files SET missing=0 WHERE path=?",[&p])?;return Ok(());}}
+ drop(c);let mut f=File::open(path)?;let mut hasher=blake3::Hasher::new();let mut buf=[0u8;64*1024];loop{let n=f.read(&mut buf)?;if n==0{break;}hasher.update(&buf[..n]);}let hash=hasher.finalize().to_hex().to_string();let md=metadata::extract(path).unwrap_or_else(|_|metadata::Metadata{title:path.file_stem().and_then(|x|x.to_str()).unwrap_or("Untitled").to_string(),..Default::default()});let cover=if let Some(bytes)=md.cover{let dir=cfg.cache_dir()?;std::fs::create_dir_all(&dir)?;let cp=dir.join(format!("{hash}.img"));if bytes.len()<=10*1024*1024{std::fs::write(&cp,bytes)?;Some(cp.to_string_lossy().to_string())}else{None}}else{None};let c=db.conn.lock().unwrap();let tx=c.unchecked_transaction()?;let book_id: i64=if let Ok(x)=tx.query_row("SELECT book_id FROM files WHERE hash=? AND format=?",params![hash,format],|r|r.get(0)){x}else{tx.execute("INSERT INTO books(title,authors,series,series_index,year,publisher,language,description,cover) VALUES(?,?,?,?,?,?,?,?,?)",params![md.title,md.authors,md.series,md.series_index,md.year,md.publisher,md.language,md.description,cover])?;tx.last_insert_rowid()};tx.execute("INSERT INTO files(book_id,hash,format,size,modified,path,title,authors,series,series_index,year,isbn,publisher,language,description,cover,missing) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(path) DO UPDATE SET book_id=excluded.book_id,hash=excluded.hash,format=excluded.format,size=excluded.size,modified=excluded.modified,title=excluded.title,authors=excluded.authors,missing=0",params![book_id,hash,format,size,modified,p,md.title,md.authors,md.series,md.series_index,md.year,None::<String>,md.publisher,md.language,md.description,cover])?;tx.commit()?;Ok(())}
+
+#[cfg(test)] mod tests { use super::*; use tempfile::tempdir; #[test] fn indexes_and_keeps_rename(){let d=tempdir().unwrap();let root=d.path().join("books");std::fs::create_dir(&root).unwrap();std::fs::write(root.join("A.epub"),b"not an epub").unwrap();let db=LibraryDb::open(&d.path().join("x.sqlite3")).unwrap();let mut c=Config::default();c.library.roots=vec![root.to_string_lossy().into()];assert_eq!(reconcile(&db,&c,None).unwrap(),1);let id=db.all().unwrap()[0].id;std::fs::rename(root.join("A.epub"),root.join("B.epub")).unwrap();reconcile(&db,&c,None).unwrap();assert_eq!(db.all().unwrap()[0].id,id);}}
