@@ -17,6 +17,11 @@ and cancellation events over a bounded channel. Do not reintroduce a shared
 `Arc<Mutex<Connection>>`, synchronous database reads from rendering/input
 code, nested blocking input loops, or full-database reloads for each book.
 SQLite uses WAL mode; database locks and NAS calls belong to the worker.
+Metadata parsers validate candidates and use `metadata::fallback` rather than
+inventing authors or duplicating filename parsing. Increment the metadata
+revision when extraction behavior changes; refresh must reuse stored hashes.
+All strings entering Ratatui or CLI output pass through `display` sanitization
+and cell-width truncation.
 
 Commands: `cargo fmt --all`, `cargo test`, `cargo clippy --all-targets -- -D warnings`,
 `nix develop`, `nix build`, and `nix run .`.

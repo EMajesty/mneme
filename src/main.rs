@@ -2,6 +2,7 @@ mod app;
 mod cli;
 mod config;
 mod db;
+mod display;
 mod jobs;
 mod library;
 mod metadata;
@@ -15,8 +16,8 @@ fn main() -> Result<()> {
     let cfg = config::Config::load(cli.config.as_deref())?;
     let db = db::LibraryDb::open(&cfg.data_dir()?.join("library.sqlite3"))?;
     match cli.command {
-        Some(cli::Command::Sync) => {
-            jobs::sync_once(&db, &cfg)?;
+        Some(cli::Command::Sync { refresh_metadata }) => {
+            jobs::sync_once(&db, &cfg, refresh_metadata)?;
             println!("Sync complete");
         }
         Some(cli::Command::List { json }) => cli::list(&db, json)?,

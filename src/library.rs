@@ -15,6 +15,7 @@ pub fn reconcile_store(
     cfg: &Config,
     cancel: &AtomicBool,
     events: &SyncSender<JobEvent>,
+    refresh: bool,
 ) -> Result<()> {
     let mut indexed = 0;
     let mut new_books = 0;
@@ -52,7 +53,7 @@ pub fn reconcile_store(
                 continue;
             }
             let p = path.to_string_lossy().to_string();
-            match store.index(path, cfg, cancel) {
+            match store.index(path, cfg, cancel, refresh) {
                 Ok((book, is_new)) => {
                     seen.insert(p.clone());
                     indexed += 1;
@@ -117,7 +118,7 @@ mod tests {
         let mut c = Config::default();
         c.library.roots = vec![root.to_string_lossy().into()];
         let (tx, rx) = mpsc::sync_channel(20);
-        reconcile_store(&mut s, &c, &AtomicBool::new(false), &tx).unwrap();
+        reconcile_store(&mut s, &c, &AtomicBool::new(false), &tx, false).unwrap();
         assert_eq!(s.all().unwrap().len(), 1);
         assert!(s.all().unwrap()[0].duplicate);
         assert!(
@@ -137,8 +138,58 @@ mod tests {
         let (tx, _) = mpsc::sync_channel(20);
         let flag = AtomicBool::new(true);
         let mut s = db.store().unwrap();
-        assert!(reconcile_store(&mut s, &c, &flag, &tx).is_err());
+        assert!(reconcile_store(&mut s, &c, &flag, &tx, false).is_err());
         let _ = Duration::from_millis(1);
         let _ = thread::current();
+    }
+    #[test]
+    fn metadata_refresh_reuses_identity_and_preserves_override() {
+        let d = tempdir().unwrap();
+        let root = d.path().join("books");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("book.pdf");
+        std::fs::write(
+            &file,
+            b"%PDF-1.4 trailer /Info 7 0 R 7 0 obj << /Title (A title) >> endobj",
+        )
+        .unwrap();
+        let db = LibraryDb::open(&d.path().join("db")).unwrap();
+        let mut store = db.store().unwrap();
+        let cfg = Config::default();
+        let first = store
+            .index(&file, &cfg, &AtomicBool::new(false), false)
+            .unwrap()
+            .0;
+        store
+            .conn
+            .execute(
+                "UPDATE books SET override_title='User title' WHERE id=?",
+                [first.id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE files SET metadata_revision=1 WHERE book_id=?",
+                [first.id],
+            )
+            .unwrap();
+        let refreshed = store
+            .index(&file, &cfg, &AtomicBool::new(false), true)
+            .unwrap()
+            .0;
+        assert_eq!(first.id, refreshed.id);
+        assert_eq!(refreshed.title, "User title");
+        assert_eq!(
+            store
+                .conn
+                .query_row(
+                    "SELECT metadata_revision FROM files WHERE book_id=?",
+                    [first.id],
+                    |r| r.get::<_, i64>(0)
+                )
+                .unwrap(),
+            crate::metadata::REVISION
+        );
     }
 }

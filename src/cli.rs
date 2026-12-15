@@ -1,4 +1,4 @@
-use crate::{config::Config, db::LibraryDb, search};
+use crate::{config::Config, db::LibraryDb, display, search};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -16,7 +16,10 @@ pub struct Cli {
 }
 #[derive(Subcommand)]
 pub enum Command {
-    Sync,
+    Sync {
+        #[arg(long)]
+        refresh_metadata: bool,
+    },
     List {
         #[arg(long)]
         json: bool,
@@ -43,7 +46,12 @@ pub fn list(db: &LibraryDb, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&x)?)
     } else {
         for b in x {
-            println!("{}\t{}\t{}", b.title, b.authors, b.format)
+            println!(
+                "{}\t{}\t{}",
+                display::clean(&b.title),
+                display::clean(&b.authors),
+                display::clean(&b.format)
+            )
         }
     }
     Ok(())
@@ -55,7 +63,12 @@ pub fn search(db: &LibraryDb, q: &str, json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&x)?)
     } else {
         for b in x {
-            println!("{}\t{}\t{}", b.title, b.authors, b.format)
+            println!(
+                "{}\t{}\t{}",
+                display::clean(&b.title),
+                display::clean(&b.authors),
+                display::clean(&b.format)
+            )
         }
     }
     Ok(())
@@ -64,7 +77,7 @@ pub fn roots(cfg: &Config, a: RootAction) -> Result<()> {
     match a {
         RootAction::List => {
             for r in &cfg.library.roots {
-                println!("{r}")
+                println!("{}", display::clean(r))
             }
         }
         RootAction::Add { path } => {
@@ -79,10 +92,13 @@ pub fn roots(cfg: &Config, a: RootAction) -> Result<()> {
 pub fn doctor(cfg: &Config, db: &LibraryDb) -> Result<()> {
     println!(
         "Config: {}",
-        cfg.path
-            .as_deref()
-            .unwrap_or(std::path::Path::new("default"))
-            .display()
+        display::clean(
+            &cfg.path
+                .as_deref()
+                .unwrap_or(std::path::Path::new("default"))
+                .display()
+                .to_string()
+        )
     );
     println!(
         "Roots: {}\nIndexed files: {}",
@@ -92,7 +108,7 @@ pub fn doctor(cfg: &Config, db: &LibraryDb) -> Result<()> {
     for r in cfg.roots() {
         println!(
             "  {} [{}]",
-            r.display(),
+            display::clean(&r.display().to_string()),
             if r.is_dir() {
                 "available"
             } else {

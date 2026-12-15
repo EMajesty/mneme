@@ -1,6 +1,7 @@
 use crate::{
     config::Config,
     db::{Book, LibraryDb},
+    display,
     jobs::{JobEvent, Worker},
     search,
 };
@@ -35,7 +36,7 @@ pub fn run(cfg: Config, db: LibraryDb) -> Result<()> {
         return Ok(());
     }
     let worker = Worker::start(db, cfg);
-    let _ = worker.sync();
+    let _ = worker.sync(false);
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen)?;
@@ -91,11 +92,11 @@ fn ui(term: &mut Terminal<CrosstermBackend<io::Stdout>>, worker: Worker) -> Resu
                         } => {
                             status = format!(
                                 "Scanning · {indexed} indexed · {new_books} new · {errors} errors · {}",
-                                truncate(&current, 35)
+                                display::cells(&current, 35)
                             )
                         }
                         JobEvent::Error(error) => {
-                            status = format!("Indexing error: {}", truncate(&error, 55))
+                            status = format!("Indexing error: {}", display::cells(&error, 55))
                         }
                         JobEvent::Completed {
                             indexed,
@@ -204,9 +205,16 @@ fn handle_key(
             if *scanning {
                 worker.cancel();
                 *status = "Cancelling scan…".into();
-            } else if worker.sync() {
+            } else if worker.sync(false) {
                 *scanning = true;
                 *status = "Starting sync…".into();
+            }
+            false
+        }
+        (KeyCode::Char('R'), _) => {
+            if !*scanning && worker.sync(true) {
+                *scanning = true;
+                *status = "Refreshing metadata…".into();
             }
             false
         }
@@ -230,7 +238,9 @@ fn handle_key(
             false
         }
         (KeyCode::Char('?'), _) => {
-            *status = "j/k navigate · / search · r sync/cancel · Ctrl-c cancel · q quit".into();
+            *status =
+                "j/k navigate · / search · r sync · R refresh metadata · Ctrl-c cancel · q quit"
+                    .into();
             false
         }
         _ => false,
@@ -287,9 +297,9 @@ fn draw(
             .filter_map(|id| books.iter().find(|b| b.id == *id))
             .map(|b| {
                 Row::new(vec![
-                    b.title.clone(),
-                    b.authors.clone(),
-                    b.format.to_uppercase(),
+                    display::cells(&b.title, 38),
+                    display::cells(&b.authors, 25),
+                    display::cells(&b.format.to_uppercase(), 8),
                 ])
             });
         let table = Table::new(
@@ -311,11 +321,11 @@ fn draw(
             .map(|b| {
                 format!(
                     "{}\n{}\n{}\n{}\n{}",
-                    b.title,
-                    b.authors,
+                    display::clean(&b.title),
+                    display::clean(&b.authors),
                     b.year.map(|x| x.to_string()).unwrap_or_default(),
-                    b.tags,
-                    b.filename
+                    display::clean(&b.tags),
+                    display::clean(&b.filename)
                 )
             })
             .unwrap_or_else(|| {
@@ -330,14 +340,7 @@ fn draw(
                 .block(Block::default().borders(Borders::LEFT).title(" Details ")),
             cols[1],
         );
-        f.render_widget(Paragraph::new(status), rows[2]);
+        f.render_widget(Paragraph::new(display::clean(status)), rows[2]);
     })?;
     Ok(())
-}
-fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        s.into()
-    } else {
-        s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
-    }
 }

@@ -118,8 +118,8 @@ impl LibraryStore {
         Ok(self
             .conn
             .query_row(
-                "SELECT size= ? AND modified=? FROM files WHERE path=?",
-                params![size, modified, path],
+                "SELECT size= ? AND modified=? AND metadata_revision=? FROM files WHERE path=?",
+                params![size, modified, crate::metadata::REVISION, path],
                 |r| r.get(0),
             )
             .optional()?
@@ -135,6 +135,7 @@ impl LibraryStore {
         path: &Path,
         _cfg: &crate::config::Config,
         cancel: &std::sync::atomic::AtomicBool,
+        refresh: bool,
     ) -> Result<(Book, bool)> {
         let meta = std::fs::metadata(path)?;
         let size = meta.len() as i64;
@@ -143,43 +144,51 @@ impl LibraryStore {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
         let p = path.to_string_lossy().to_string();
-        if self.unchanged(&p, size, modified)? {
+        let existing: Option<(String, String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT hash,format,book_id,metadata_revision FROM files WHERE path=?",
+                [&p],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if !refresh && self.unchanged(&p, size, modified)? {
             self.mark_seen(&p)?;
             return Ok((
                 self.book_for_path(&p)?.expect("unchanged file has book"),
                 false,
             ));
         }
-        let mut file = std::fs::File::open(path)?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = [0u8; 65536];
-        loop {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                anyhow::bail!("cancelled");
+        let (hash, old_book) = if let Some((hash, _, book, _revision)) =
+            existing.filter(|x| refresh || x.3 != crate::metadata::REVISION)
+        {
+            (hash, Some(book))
+        } else {
+            let mut file = std::fs::File::open(path)?;
+            let mut hasher = blake3::Hasher::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    anyhow::bail!("cancelled");
+                }
+                let n = std::io::Read::read(&mut file, &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
             }
-            let n = std::io::Read::read(&mut file, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let hash = hasher.finalize().to_hex().to_string();
+            (hasher.finalize().to_hex().to_string(), None)
+        };
         let format = path
             .extension()
             .and_then(|x| x.to_str())
             .unwrap_or("")
             .to_lowercase();
-        let md = crate::metadata::extract(path).unwrap_or_else(|_| crate::metadata::Metadata {
-            title: path
-                .file_stem()
-                .and_then(|x| x.to_str())
-                .unwrap_or("Untitled")
-                .replace(['_', '-'], " "),
-            ..Default::default()
-        });
+        let md = crate::metadata::extract(path).unwrap_or_else(|_| crate::metadata::fallback(path));
         let tx = self.conn.transaction()?;
-        let book_id: i64=tx.query_row("SELECT book_id FROM files WHERE hash=? AND format=? LIMIT 1",params![hash,format],|r|r.get(0)).optional()?.unwrap_or_else(||{tx.execute("INSERT INTO books(title,authors,series,series_index,year,publisher,language,description) VALUES(?,?,?,?,?,?,?,?)",params![md.title,md.authors,md.series,md.series_index,md.year,md.publisher,md.language,md.description]).unwrap();tx.last_insert_rowid()});
-        tx.execute("INSERT INTO files(book_id,hash,format,size,modified,path,title,authors,series,series_index,year,publisher,language,description,cover,missing) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(path) DO UPDATE SET book_id=excluded.book_id,hash=excluded.hash,format=excluded.format,size=excluded.size,modified=excluded.modified,title=excluded.title,authors=excluded.authors,series=excluded.series,series_index=excluded.series_index,year=excluded.year,publisher=excluded.publisher,language=excluded.language,description=excluded.description,missing=0",params![book_id,hash,format,size,modified,p,md.title,md.authors,md.series,md.series_index,md.year,md.publisher,md.language,md.description,Option::<String>::None])?;
+        let book_id: i64=old_book.or(tx.query_row("SELECT book_id FROM files WHERE hash=? AND format=? LIMIT 1",params![hash,format],|r|r.get(0)).optional()?).unwrap_or_else(||{tx.execute("INSERT INTO books(title,authors,series,series_index,year,publisher,language,description) VALUES(?,?,?,?,?,?,?,?)",params![md.title,md.authors,md.series,md.series_index,md.year,md.publisher,md.language,md.description]).unwrap();tx.last_insert_rowid()});
+        tx.execute("UPDATE books SET title=?,authors=?,series=?,series_index=?,year=?,publisher=?,language=?,description=? WHERE id=?",params![md.title,md.authors,md.series,md.series_index,md.year,md.publisher,md.language,md.description,book_id])?;
+        tx.execute("INSERT INTO files(book_id,hash,format,size,modified,path,title,authors,series,series_index,year,publisher,language,description,cover,missing,metadata_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET book_id=excluded.book_id,hash=excluded.hash,format=excluded.format,size=excluded.size,modified=excluded.modified,title=excluded.title,authors=excluded.authors,series=excluded.series,series_index=excluded.series_index,year=excluded.year,publisher=excluded.publisher,language=excluded.language,description=excluded.description,missing=0,metadata_revision=excluded.metadata_revision",params![book_id,hash,format,size,modified,p,md.title,md.authors,md.series,md.series_index,md.year,md.publisher,md.language,md.description,Option::<String>::None,0,crate::metadata::REVISION])?;
         tx.commit()?;
         Ok((
             self.book_for_path(&p)?.expect("indexed file has book"),
@@ -219,15 +228,23 @@ fn migrate(c: &Connection) -> Result<()> {
     let version: i64 = c.query_row("SELECT version FROM schema_version LIMIT 1", [], |r| {
         r.get(0)
     })?;
+    let initial_has_files: bool = c.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='files'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    if version < 2 && initial_has_files {
+        c.execute_batch("ALTER TABLE files RENAME TO files_legacy; CREATE TABLE files(id INTEGER PRIMARY KEY,book_id INTEGER NOT NULL REFERENCES books(id),hash TEXT NOT NULL,format TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,path TEXT NOT NULL UNIQUE,title TEXT,authors TEXT,series TEXT,series_index REAL,year INTEGER,isbn TEXT,publisher TEXT,language TEXT,description TEXT,cover TEXT,missing INTEGER NOT NULL DEFAULT 0); INSERT INTO files SELECT * FROM files_legacy; DROP TABLE files_legacy; UPDATE schema_version SET version=2;")?;
+    }
     let has_files: bool = c.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='files'",
         [],
         |r| r.get::<_, i64>(0),
     )? != 0;
-    if version < 2 && has_files {
-        c.execute_batch("ALTER TABLE files RENAME TO files_legacy; CREATE TABLE files(id INTEGER PRIMARY KEY,book_id INTEGER NOT NULL REFERENCES books(id),hash TEXT NOT NULL,format TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,path TEXT NOT NULL UNIQUE,title TEXT,authors TEXT,series TEXT,series_index REAL,year INTEGER,isbn TEXT,publisher TEXT,language TEXT,description TEXT,cover TEXT,missing INTEGER NOT NULL DEFAULT 0); INSERT INTO files SELECT * FROM files_legacy; DROP TABLE files_legacy; UPDATE schema_version SET version=2;")?;
+    if version < 3 && has_files {
+        c.execute_batch("ALTER TABLE files ADD COLUMN metadata_revision INTEGER NOT NULL DEFAULT 1; UPDATE schema_version SET version=3;")?;
     }
-    c.execute_batch("CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,book_id INTEGER NOT NULL REFERENCES books(id),hash TEXT NOT NULL,format TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,path TEXT NOT NULL UNIQUE,title TEXT,authors TEXT,series TEXT,series_index REAL,year INTEGER,isbn TEXT,publisher TEXT,language TEXT,description TEXT,cover TEXT,missing INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS tags(book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,tag TEXT NOT NULL,PRIMARY KEY(book_id,tag)); CREATE INDEX IF NOT EXISTS files_hash ON files(hash); CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag); UPDATE schema_version SET version=2;")?;
+    c.execute_batch("CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,book_id INTEGER NOT NULL REFERENCES books(id),hash TEXT NOT NULL,format TEXT NOT NULL,size INTEGER NOT NULL,modified INTEGER NOT NULL,path TEXT NOT NULL UNIQUE,title TEXT,authors TEXT,series TEXT,series_index REAL,year INTEGER,isbn TEXT,publisher TEXT,language TEXT,description TEXT,cover TEXT,missing INTEGER NOT NULL DEFAULT 0,metadata_revision INTEGER NOT NULL DEFAULT 1); CREATE TABLE IF NOT EXISTS tags(book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,tag TEXT NOT NULL,PRIMARY KEY(book_id,tag)); CREATE INDEX IF NOT EXISTS files_hash ON files(hash); CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag); UPDATE schema_version SET version=3;")?;
     Ok(())
 }
 

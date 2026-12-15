@@ -31,7 +31,7 @@ pub enum JobEvent {
     Cancelled,
 }
 enum Command {
-    Sync,
+    Sync { refresh: bool },
 }
 pub struct Worker {
     commands: SyncSender<Command>,
@@ -63,10 +63,10 @@ impl Worker {
                     let _ = etx.send(JobEvent::Error(e.to_string()));
                 }
             }
-            while let Ok(Command::Sync) = crx.recv() {
+            while let Ok(Command::Sync { refresh }) = crx.recv() {
                 flag.store(false, Ordering::Relaxed);
                 let _ = etx.send(JobEvent::ScanStarted);
-                if let Err(e) = library::reconcile_store(&mut store, &cfg, &flag, &etx) {
+                if let Err(e) = library::reconcile_store(&mut store, &cfg, &flag, &etx, refresh) {
                     if e.to_string() == "cancelled" {
                         let _ = etx.send(JobEvent::Cancelled);
                     } else {
@@ -83,7 +83,7 @@ impl Worker {
             busy,
         }
     }
-    pub fn sync(&self) -> bool {
+    pub fn sync(&self, refresh: bool) -> bool {
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -91,7 +91,7 @@ impl Worker {
         {
             return false;
         }
-        if self.commands.try_send(Command::Sync).is_ok() {
+        if self.commands.try_send(Command::Sync { refresh }).is_ok() {
             true
         } else {
             self.busy.store(false, Ordering::Release);
@@ -102,11 +102,11 @@ impl Worker {
         self.cancel.store(true, Ordering::Relaxed)
     }
 }
-pub fn sync_once(db: &LibraryDb, cfg: &Config) -> anyhow::Result<()> {
+pub fn sync_once(db: &LibraryDb, cfg: &Config, refresh: bool) -> anyhow::Result<()> {
     let mut s = db.store()?;
     let (tx, rx) = mpsc::sync_channel(128);
     let drain = std::thread::spawn(move || while rx.recv().is_ok() {});
-    let result = library::reconcile_store(&mut s, cfg, &AtomicBool::new(false), &tx);
+    let result = library::reconcile_store(&mut s, cfg, &AtomicBool::new(false), &tx, refresh);
     drop(tx);
     let _ = drain.join();
     result
@@ -128,8 +128,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.library.roots = vec![root.to_string_lossy().into()];
         let worker = Worker::start(db, cfg);
-        assert!(worker.sync());
-        assert!(!worker.sync());
+        assert!(worker.sync(false));
+        assert!(!worker.sync(false));
         let mut saw_book = false;
         let mut saw_done = false;
         while let Ok(event) = worker.events.recv_timeout(Duration::from_secs(3)) {
