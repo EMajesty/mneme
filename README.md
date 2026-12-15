@@ -45,3 +45,11 @@ This proof of concept has no online metadata, filesystem watching, PDF cover
 rendering, external-reader keybinding, or rich metadata/tag editing overlay.
 The persistent database, reconciliation identity handling, CLI, background
 startup indexing, search, and core TUI browser are implemented first.
+
+Indexing is worker-owned and incremental. The TUI first receives cached
+records from the worker, then applies bounded book/progress events as
+reconciliation commits them. Filesystem traversal, hashing, parsing, and
+SQLite writes never run on the TUI thread. Press `r` to start a sync, `r`
+again or `Ctrl-C` to cancel it, and use `/` for non-blocking search input. A
+slow or unavailable root reports an error and is not used for missing-file
+reconciliation.

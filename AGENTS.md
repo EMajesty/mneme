@@ -11,5 +11,12 @@ missing after a successful scan of the relevant configured root. Do not follow
 directory symlinks by default, do not shell-interpolate paths, and treat books
 as untrusted input. Keep dependencies and abstractions small.
 
+The TUI owns only an in-memory book model. A worker owns the SQLite connection
+and publishes cached-load, scan, incremental-book, progress, error, completion,
+and cancellation events over a bounded channel. Do not reintroduce a shared
+`Arc<Mutex<Connection>>`, synchronous database reads from rendering/input
+code, nested blocking input loops, or full-database reloads for each book.
+SQLite uses WAL mode; database locks and NAS calls belong to the worker.
+
 Commands: `cargo fmt --all`, `cargo test`, `cargo clippy --all-targets -- -D warnings`,
 `nix develop`, `nix build`, and `nix run .`.

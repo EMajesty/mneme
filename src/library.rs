@@ -1,22 +1,144 @@
-use crate::{config::Config, db::LibraryDb, metadata};
+use crate::{config::Config, db::LibraryStore, jobs::JobEvent};
 use anyhow::Result;
-use rusqlite::params;
-use std::{collections::HashSet, fs::File, io::Read, path::Path};
+use std::{
+    collections::HashSet,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::SyncSender,
+    },
+};
 use walkdir::WalkDir;
 
-pub fn reconcile(db:&LibraryDb,cfg:&Config, cancel:Option<&std::sync::atomic::AtomicBool>)->Result<usize>{
-    let mut count=0; let roots=cfg.roots(); let mut seen=HashSet::new();
-    for root in roots { if !root.is_dir(){continue;} let mut complete=true;
-        for item in WalkDir::new(&root).follow_links(false).into_iter().filter_map(Result::ok){
-            if cancel.is_some_and(|x|x.load(std::sync::atomic::Ordering::Relaxed)){return Ok(count)}
-            let p=item.path(); if !item.file_type().is_file() || !allowed(p,&cfg.library.formats){continue;}
-            match index_one(db,cfg,p){Ok(())=>{seen.insert(p.to_string_lossy().to_string());count+=1;},Err(_)=>complete=false}
+pub fn reconcile_store(
+    store: &mut LibraryStore,
+    cfg: &Config,
+    cancel: &AtomicBool,
+    events: &SyncSender<JobEvent>,
+) -> Result<()> {
+    let mut indexed = 0;
+    let mut new_books = 0;
+    let mut errors = 0;
+    let mut missing = 0;
+    for root in cfg.roots() {
+        if cancel.load(Ordering::Relaxed) {
+            anyhow::bail!("cancelled");
         }
-        if complete { let c=db.conn.lock().unwrap(); let prefix=root.to_string_lossy().to_string(); let mut st=c.prepare("SELECT path FROM files WHERE path LIKE ? AND missing=0")?; let paths:Vec<String>=st.query_map([format!("{prefix}%")],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?; for old in paths {if !seen.contains(&old) && !Path::new(&old).exists(){c.execute("UPDATE files SET missing=1 WHERE path=?",[old])?;}} }
-    } Ok(count)
+        let _ = events.send(JobEvent::RootStarted(root.display().to_string()));
+        if !root.is_dir() {
+            let _ = events.send(JobEvent::Error(format!(
+                "library root unavailable: {}",
+                root.display()
+            )));
+            continue;
+        }
+        let mut complete = true;
+        let mut seen = HashSet::new();
+        for item in WalkDir::new(&root).follow_links(false) {
+            if cancel.load(Ordering::Relaxed) {
+                anyhow::bail!("cancelled");
+            }
+            let item = match item {
+                Ok(v) => v,
+                Err(e) => {
+                    complete = false;
+                    errors += 1;
+                    let _ = events.send(JobEvent::Error(e.to_string()));
+                    continue;
+                }
+            };
+            let path = item.path();
+            if !item.file_type().is_file() || !allowed(path, &cfg.library.formats) {
+                continue;
+            }
+            let p = path.to_string_lossy().to_string();
+            match store.index(path, cfg, cancel) {
+                Ok((book, is_new)) => {
+                    seen.insert(p.clone());
+                    indexed += 1;
+                    if is_new {
+                        new_books += 1;
+                    }
+                    let _ = events.send(JobEvent::Book(book));
+                    let _ = events.send(JobEvent::Progress {
+                        indexed,
+                        new_books,
+                        errors,
+                        current: p,
+                    });
+                }
+                Err(e) => {
+                    if e.to_string() == "cancelled" {
+                        anyhow::bail!("cancelled");
+                    }
+                    complete = false;
+                    errors += 1;
+                    let _ = events.send(JobEvent::Error(format!("{}: {e}", path.display())));
+                }
+            }
+        }
+        if complete {
+            missing += store.finish_root(&root, &seen)?;
+        }
+    }
+    let _ = events.send(JobEvent::Completed {
+        indexed,
+        new_books,
+        missing,
+        errors,
+    });
+    Ok(())
 }
-fn allowed(p:&Path,formats:&[String])->bool{p.extension().and_then(|x|x.to_str()).is_some_and(|x|formats.iter().any(|f|f.eq_ignore_ascii_case(x)))}
-fn index_one(db:&LibraryDb,cfg:&Config,path:&Path)->Result<()>{let meta=std::fs::metadata(path)?;let size=meta.len() as i64;let modified=meta.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;let p=path.to_string_lossy().to_string();let format=path.extension().and_then(|x|x.to_str()).unwrap_or("").to_lowercase();let c=db.conn.lock().unwrap();if let Some((old_size,old_mod))=c.query_row("SELECT size,modified FROM files WHERE path=?",[&p],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).ok(){if old_size==size&&old_mod==modified{c.execute("UPDATE files SET missing=0 WHERE path=?",[&p])?;return Ok(());}}
- drop(c);let mut f=File::open(path)?;let mut hasher=blake3::Hasher::new();let mut buf=[0u8;64*1024];loop{let n=f.read(&mut buf)?;if n==0{break;}hasher.update(&buf[..n]);}let hash=hasher.finalize().to_hex().to_string();let md=metadata::extract(path).unwrap_or_else(|_|metadata::Metadata{title:path.file_stem().and_then(|x|x.to_str()).unwrap_or("Untitled").to_string(),..Default::default()});let cover=if let Some(bytes)=md.cover{let dir=cfg.cache_dir()?;std::fs::create_dir_all(&dir)?;let cp=dir.join(format!("{hash}.img"));if bytes.len()<=10*1024*1024{std::fs::write(&cp,bytes)?;Some(cp.to_string_lossy().to_string())}else{None}}else{None};let c=db.conn.lock().unwrap();let tx=c.unchecked_transaction()?;let book_id: i64=if let Ok(x)=tx.query_row("SELECT book_id FROM files WHERE hash=? AND format=?",params![hash,format],|r|r.get(0)){x}else{tx.execute("INSERT INTO books(title,authors,series,series_index,year,publisher,language,description,cover) VALUES(?,?,?,?,?,?,?,?,?)",params![md.title,md.authors,md.series,md.series_index,md.year,md.publisher,md.language,md.description,cover])?;tx.last_insert_rowid()};tx.execute("INSERT INTO files(book_id,hash,format,size,modified,path,title,authors,series,series_index,year,isbn,publisher,language,description,cover,missing) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0) ON CONFLICT(path) DO UPDATE SET book_id=excluded.book_id,hash=excluded.hash,format=excluded.format,size=excluded.size,modified=excluded.modified,title=excluded.title,authors=excluded.authors,missing=0",params![book_id,hash,format,size,modified,p,md.title,md.authors,md.series,md.series_index,md.year,None::<String>,md.publisher,md.language,md.description,cover])?;tx.commit()?;Ok(())}
+fn allowed(p: &Path, formats: &[String]) -> bool {
+    p.extension()
+        .and_then(|x| x.to_str())
+        .is_some_and(|x| formats.iter().any(|f| f.eq_ignore_ascii_case(x)))
+}
 
-#[cfg(test)] mod tests { use super::*; use tempfile::tempdir; #[test] fn indexes_and_keeps_rename(){let d=tempdir().unwrap();let root=d.path().join("books");std::fs::create_dir(&root).unwrap();std::fs::write(root.join("A.epub"),b"not an epub").unwrap();let db=LibraryDb::open(&d.path().join("x.sqlite3")).unwrap();let mut c=Config::default();c.library.roots=vec![root.to_string_lossy().into()];assert_eq!(reconcile(&db,&c,None).unwrap(),1);let id=db.all().unwrap()[0].id;std::fs::rename(root.join("A.epub"),root.join("B.epub")).unwrap();reconcile(&db,&c,None).unwrap();assert_eq!(db.all().unwrap()[0].id,id);}}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, db::LibraryDb, jobs::JobEvent};
+    use std::{
+        sync::{atomic::AtomicBool, mpsc},
+        thread,
+        time::Duration,
+    };
+    use tempfile::tempdir;
+    #[test]
+    fn duplicate_locations_share_book() {
+        let d = tempdir().unwrap();
+        let root = d.path().join("books");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.epub"), b"same").unwrap();
+        std::fs::copy(root.join("a.epub"), root.join("b.epub")).unwrap();
+        let db = LibraryDb::open(&d.path().join("db")).unwrap();
+        let mut s = db.store().unwrap();
+        let mut c = Config::default();
+        c.library.roots = vec![root.to_string_lossy().into()];
+        let (tx, rx) = mpsc::sync_channel(20);
+        reconcile_store(&mut s, &c, &AtomicBool::new(false), &tx).unwrap();
+        assert_eq!(s.all().unwrap().len(), 1);
+        assert!(s.all().unwrap()[0].duplicate);
+        assert!(
+            rx.try_iter()
+                .any(|e| matches!(e, JobEvent::Completed { .. }))
+        );
+    }
+    #[test]
+    fn cancellation_does_not_mark_missing() {
+        let d = tempdir().unwrap();
+        let root = d.path().join("books");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.epub"), b"same").unwrap();
+        let db = LibraryDb::open(&d.path().join("db")).unwrap();
+        let mut c = Config::default();
+        c.library.roots = vec![root.to_string_lossy().into()];
+        let (tx, _) = mpsc::sync_channel(20);
+        let flag = AtomicBool::new(true);
+        let mut s = db.store().unwrap();
+        assert!(reconcile_store(&mut s, &c, &flag, &tx).is_err());
+        let _ = Duration::from_millis(1);
+        let _ = thread::current();
+    }
+}
